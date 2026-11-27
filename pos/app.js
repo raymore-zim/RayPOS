@@ -4,13 +4,22 @@ const db = new DB();
 const STORED_CFG = JSON.parse(localStorage.getItem('pos-cfg') || '{}');
 if (STORED_CFG.store == 'Offline POS') STORED_CFG.store = 'RayPOS';
 const CFG = { store: 'RayPOS', tax: 15, zig: 27, ...STORED_CFG }; // editable in Settings
-const S = { products: [], suppliers: [], sales: [], stockins: [], cart: [], cat: 'All', q: '', tax: false, disc: 0, cust: '', customers: [], expenses: [], users: [], held: [] };
+const S = { products: [], product_uoms: [], suppliers: [], sales: [], stockins: [], cart: [], cat: 'All', q: '', tax: false, disc: 0, cust: '', customers: [], expenses: [], users: [], held: [] };
 const money = n => '$' + (+n).toFixed(2);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const find = id => S.products.find(p => p.id == id);
 const sname = id => S.suppliers.find(s => s.id == id)?.name || '—';
 const when = d => new Date(d).toLocaleString();
-const status = p => p.stock <= 0 ? ['Out of Stock', 'out'] : p.stock <= p.low ? ['Low Stock', 'low'] : ['In Stock', 'ok'];
+const status = p => p.stock_quantity <= 0 ? ['Out of Stock', 'out'] : p.stock_quantity <= p.low_stock_threshold ? ['Low Stock', 'low'] : ['In Stock', 'ok'];
+const productUoms = id => S.product_uoms.filter(u => u.product_id == id);
+function formatStock(p) {
+  const quantity = p.stock_quantity, pack = productUoms(p.id).filter(u => u.conversion_factor > 1).sort((a, b) => b.conversion_factor - a.conversion_factor)[0];
+  if (!pack) return `${quantity} Units (${quantity} total)`;
+  const cases = Math.floor(quantity / pack.conversion_factor), units = quantity % pack.conversion_factor;
+  const label = (pack.uom_name.match(/^(.+?)\s+of\s+\d+/i)?.[1] || pack.uom_name).replace(/s$/i, '');
+  const plural = /(?:s|x|z|ch|sh)$/i.test(label) ? `${label}es` : `${label}s`;
+  return `${cases} ${cases == 1 ? label : plural}, ${units} Units (${quantity} total)`;
+}
 const dlg = $('#dlg');
 const modal = h => { dlg.innerHTML = h; if (!dlg.open) dlg.showModal(); };
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); setTimeout(() => t.classList.remove('on'), 1800); }
@@ -53,7 +62,12 @@ const iconKey = p => ICONS[p.icon] ? p.icon : EMOJI[p.icon] || 'package';
 const ic = (k, s) => `<svg class="ic" viewBox="0 0 24 24" ${s ? `style="width:${s}px;height:${s}px"` : ''}>${ICONS[k] || ICONS.package}</svg>`;
 
 async function refresh() {
-  for (const k of ['products', 'suppliers', 'sales', 'stockins', 'customers', 'expenses', 'users', 'held']) S[k] = await db.all(k);
+  for (const k of ['products', 'product_uoms', 'suppliers', 'sales', 'stockins', 'customers', 'expenses', 'users', 'held']) S[k] = await db.all(k);
+  S.held = S.held.map(h => ({ ...h, cart: h.cart.map(l => {
+    if (l.price != null && l.conversion_factor) return l;
+    const p = find(l.id);
+    return { ...l, uom_id: null, uom_name: 'Unit', conversion_factor: 1, price: p?.selling_price ?? 0, cost: p?.average_unit_cost ?? 0 };
+  }) }));
   renderPills(); renderGrid(); renderCart(); renderInv(); renderSup(); renderHist(); renderMore();
 }
 
@@ -67,24 +81,36 @@ function renderGrid() {
   const q = S.q.toLowerCase();
   const L = S.products.filter(p => (S.cat == 'All' || p.category == S.cat) && (!q || (p.name + ' ' + p.sku).toLowerCase().includes(q)));
   $('#grid').innerHTML = L.map(p => { const c = status(p)[1];
-    return `<button class="card ${c}" data-a="add" data-id="${p.id}" ${p.stock <= 0 ? 'disabled' : ''}><span class="pillst ${c}">${p.stock <= 0 ? 'Out of stock' : p.stock + ' left'}</span>${top.has(p.id) ? '<span class="star">★ Top</span>' : ''}<div class="th" style="${tint(p)}">${p.img ? `<img src="${p.img}" alt="">` : ic(iconKey(p))}</div><b>${esc(p.name)}</b><span class="pr">${money(p.price)}</span></button>`;
+    return `<button class="card ${c}" data-a="add" data-id="${p.id}" ${p.stock_quantity <= 0 ? 'disabled' : ''}><span class="pillst ${c}">${formatStock(p)}</span>${top.has(p.id) ? '<span class="star">★ Top</span>' : ''}<div class="th" style="${tint(p)}">${p.img ? `<img src="${p.img}" alt="">` : ic(iconKey(p))}</div><b>${esc(p.name)}</b><span class="pr">${money(p.selling_price)}</span></button>`;
   }).join('') || '<p class="muted">No products found.</p>';
 }
-function add(id) {
-  const p = find(id), l = S.cart.find(l => l.id == id), n = (l ? l.qty : 0) + 1;
-  if (n > p.stock) return toast('Not enough stock');
-  l ? l.qty = n : S.cart.push({ id: p.id, qty: 1 }); renderCart();
+function add(id, uomId = null) {
+  const p = find(id);
+  if (!p) return toast('Product not found');
+  const uom = uomId ? S.product_uoms.find(u => u.id == uomId && u.product_id == p.id) : null;
+  if (uomId && !uom) return toast('Product pack not found');
+  const factor = uom?.conversion_factor || 1, line = S.cart.find(l => l.id == p.id && l.uom_id == (uom?.id || null));
+  const reserved = S.cart.filter(l => l.id == p.id).reduce((sum, l) => sum + l.qty * l.conversion_factor, 0);
+  if (reserved + factor > p.stock_quantity) { toast('Not enough stock for that unit or pack'); return false; }
+  if (line) line.qty++;
+  else S.cart.push({
+    id: p.id, uom_id: uom?.id || null, uom_name: uom?.uom_name || 'Unit',
+    conversion_factor: factor, qty: 1, price: uom?.selling_price ?? p.selling_price,
+    cost: p.average_unit_cost,
+  });
+  renderCart();
+  return true;
 }
 function totals() {
-  const sub = S.cart.reduce((a, l) => a + find(l.id).price * l.qty, 0), disc = sub * S.disc / 100, tax = S.tax ? (sub - disc) * CFG.tax / 100 : 0;
+  const sub = S.cart.reduce((a, l) => a + l.price * l.qty, 0), disc = sub * S.disc / 100, tax = S.tax ? (sub - disc) * CFG.tax / 100 : 0;
   return { sub, disc, tax, total: sub - disc + tax };
 }
 function renderCart() {
   S.cart = S.cart.filter(l => find(l.id));
   $('#lines').innerHTML = S.cart.map(l => { const p = find(l.id);
-    return `<div class="line"><div class="n"><b>${esc(p.name)}</b><br><small class="muted">${money(p.price)}</small></div>
-      <button data-a="dec" data-id="${p.id}">−</button><b>${l.qty}</b><button data-a="inc" data-id="${p.id}">+</button>
-      <b style="width:60px;text-align:right">${money(p.price * l.qty)}</b><button data-a="rm" data-id="${p.id}">✕</button></div>`;
+    return `<div class="line"><div class="n"><b>${esc(p.name)}</b><br><small class="muted">${esc(l.uom_name)} · ${money(l.price)} each</small></div>
+      <button data-a="dec" data-id="${p.id}" data-uom="${l.uom_id || 0}">−</button><b>${l.qty}</b><button data-a="inc" data-id="${p.id}" data-uom="${l.uom_id || 0}">+</button>
+      <b style="width:60px;text-align:right">${money(l.price * l.qty)}</b><button data-a="rm" data-id="${p.id}" data-uom="${l.uom_id || 0}">✕</button></div>`;
   }).join('') || `<div class="empty">${ic('basket')}<b>Your cart is empty</b><span>Tap a product to add it</span></div>`;
   const t = totals();
   $('#sub').textContent = money(t.sub); $('#disc').textContent = '−' + money(t.disc); $('#discRow').hidden = !t.disc; $('#payBtn').textContent = 'Checkout • ' + money(t.total); $('#taxLbl').textContent = CFG.tax; $('#zigPrev').textContent = '≈ ZiG ' + (t.total * CFG.zig).toFixed(2); $('#tax').textContent = money(t.tax); $('#tot').textContent = money(t.total);
@@ -111,9 +137,17 @@ function checkout() {
   $('#fin').onclick = async () => {
     const m = $('#pm').value, tend = +$('#tend').value;
     const sale = { rid: 'R' + Date.now().toString(36).toUpperCase(), date: new Date().toISOString(), method: m, cashier: S.user?.name || '', customerId: S.cust, customer: S.customers.find(c => c.id == S.cust)?.name || '',
-      items: S.cart.map(l => { const p = find(l.id); return { pid: p.id, name: p.name, sku: p.sku, qty: l.qty, price: p.price, cost: p.cost, cat: p.category }; }),
+      items: S.cart.map(l => { const p = find(l.id); return {
+        pid: p.id, name: p.name, sku: p.sku, qty: l.qty, uom_id: l.uom_id,
+        uom_name: l.uom_name, conversion_factor: l.conversion_factor,
+        base_quantity: l.qty * l.conversion_factor, price: l.price, cost: l.cost, cat: p.category,
+      }; }),
       ...t, tendered: tend, change: Math.max(0, tend - due), due, cur: m == 'ZiG' ? 'ZiG ' : '$' };
-    await db.completeSale(sale); S.cart = []; S.disc = 0; S.cust = ''; await refresh(); showReceipt(sale);
+    try {
+      await db.completeSale(sale); S.cart = []; S.disc = 0; S.cust = ''; await refresh(); showReceipt(sale);
+    } catch (error) {
+      console.error('Could not complete sale', error); toast(error.message || 'Could not complete sale');
+    }
   };
 }
 function discountForm() {
@@ -123,7 +157,7 @@ function discountForm() {
 }
 function receiptHTML(s) {
   return `<div class="rc"><center><b>${esc(CFG.store)}</b><br>Receipt ${s.rid}<br>${when(s.date)}</center><hr>
-  ${s.items.map(i => `<div><span>${i.qty} × ${esc(i.name)}</span><span>${money(i.qty * i.price)}</span></div>`).join('')}<hr>
+  ${s.items.map(i => `<div><span>${i.qty} × ${esc(i.uom_name || 'Unit')} ${esc(i.name)}</span><span>${money(i.qty * i.price)}</span></div>`).join('')}<hr>
   <div><span>Subtotal</span><span>${money(s.sub)}</span></div>${s.disc ? `<div><span>Discount</span><span>−${money(s.disc)}</span></div>` : ''}<div><span>Tax</span><span>${money(s.tax)}</span></div>
   <div><b>TOTAL (USD)</b><b>${money(s.total)}</b></div><hr>
   ${s.cashier ? `<div><span>Cashier</span><span>${esc(s.cashier)}</span></div>` : ''}<div><span>Paid by</span><span>${esc(s.method)}</span></div><div><span>Due</span><span>${s.cur}${(+s.due).toFixed(2)}</span></div>
@@ -140,27 +174,55 @@ function renderInv() {
   const q = $('#iq').value.toLowerCase(), [k, d] = $('#isort').value.split(':');
   const L = S.products.filter(p => !q || (p.name + p.sku + p.category).toLowerCase().includes(q))
     .sort((a, b) => (a[k] > b[k] ? 1 : -1) * (d == 'd' ? -1 : 1));
-  $('#invT').innerHTML = `<tr><th>Product</th><th>SKU</th><th>Category</th><th>Cost</th><th>Price</th><th>Stock</th><th>Status</th><th>Supplier</th><th></th></tr>` +
+  $('#invT').innerHTML = `<tr><th>Product</th><th>SKU</th><th>Category</th><th>Average unit cost</th><th>Unit price</th><th>Stock</th><th>Status</th><th>Supplier</th><th></th></tr>` +
     L.map(p => { const [s, c] = status(p);
-      return `<tr><td>${p.img ? `<img class="mini" src="${p.img}" alt="">` : ic(iconKey(p), 18)} ${esc(p.name)}</td><td>${esc(p.sku)}</td><td>${esc(p.category)}</td><td>${money(p.cost)}</td><td>${money(p.price)}</td><td>${p.stock}</td>
+      return `<tr><td>${p.img ? `<img class="mini" src="${p.img}" alt="">` : ic(iconKey(p), 18)} ${esc(p.name)}</td><td>${esc(p.sku)}</td><td>${esc(p.category)}</td><td>${money(p.average_unit_cost)}</td><td>${money(p.selling_price)}</td><td>${formatStock(p)}</td>
       <td><span class="tag ${c}">${s}</span></td><td>${esc(sname(p.supplierId))}</td>
       <td style="white-space:nowrap"><button class="btn" data-a="editProd" data-id="${p.id}">Edit</button> <button class="btn danger" data-a="delProd" data-id="${p.id}">Delete</button></td></tr>`;
     }).join('');
 }
+const uomFields = u => `<div class="uom-row" data-uom-row>
+  <label>Pack name<input data-uom-field="uom_name" value="${esc(u.uom_name || '')}" placeholder="Case of 12" required></label>
+  <label>Pack barcode<input data-uom-field="barcode" value="${esc(u.barcode || '')}" required></label>
+  <label>Units per pack<input data-uom-field="conversion_factor" type="number" min="2" step="1" value="${esc(u.conversion_factor || '')}" required></label>
+  <label>Pack selling price ($)<input data-uom-field="selling_price" type="number" min="0" step="0.01" value="${esc(u.selling_price ?? '')}" required></label>
+  <button type="button" class="btn danger" data-a="removeUom">Remove pack</button>
+</div>`;
 function prodForm(id) {
-  const p = find(id) || { name: '', sku: '', category: '', cost: '', price: '', stock: 0, low: 5, supplierId: '', icon: '📦' };
+  const p = find(id) || { name: '', sku: '', barcode: '', category: '', average_unit_cost: 0, selling_price: 0, stock_quantity: 0, low_stock_threshold: 5, supplierId: '', icon: 'package' };
   const f = (l, n, type = 'text', req = 'required', step = '') => `<label>${l}<input name="${n}" type="${type}" ${step} ${req} value="${esc(p[n])}"></label>`;
+  const uoms = productUoms(id);
   modal(`<h3>${id ? 'Edit' : 'Add'} product</h3><form id="pf" class="fg">
-    ${f('Name', 'name')}${f('SKU / Barcode', 'sku')}${f('Category', 'category')}<label>Icon<select name="icon">${PROD_ICONS.map(k => `<option ${k == iconKey(p) ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
-    ${f('Cost price', 'cost', 'number', 'required', 'step="0.01" min="0"')}${f('Selling price', 'price', 'number', 'required', 'step="0.01" min="0"')}
-    ${f('Expiry (optional)', 'expiry', 'date', '')}<label>Photo<input name="photo" type="file" accept="image/*"></label>${f('Current stock', 'stock', 'number', 'required', 'min="0"')}${f('Low-stock alert level', 'low', 'number', 'required', 'min="0"')}
+    ${f('Name', 'name')}${f('SKU', 'sku')}${f('Base-unit barcode', 'barcode', 'text', '', '')}${f('Category', 'category')}<label>Icon<select name="icon">${PROD_ICONS.map(k => `<option ${k == iconKey(p) ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
+    ${f('Average cost per base unit ($)', 'average_unit_cost', 'number', 'required', 'step="0.000001" min="0"')}${f('Selling price per base unit ($)', 'selling_price', 'number', 'required', 'step="0.01" min="0"')}
+    ${f('Expiry (optional)', 'expiry', 'date', '')}<label>Photo<input name="photo" type="file" accept="image/*"></label>${f('Current stock (base units)', 'stock_quantity', 'number', 'required', 'min="0" step="1"')}${f('Low-stock alert level (base units)', 'low_stock_threshold', 'number', 'required', 'min="0" step="1"')}
     <label>Supplier<select name="supplierId"><option value="">— none —</option>${S.suppliers.map(s => `<option value="${s.id}" ${s.id == p.supplierId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+    <div class="uom-section"><div class="bar"><b>Pack / case units</b><button type="button" class="btn" data-a="addUom">+ Add pack</button></div>
+      <p class="muted">Each pack converts to an integer number of base units. Its barcode and selling price are for the whole pack.</p>
+      <div id="uomRows">${uoms.map(uomFields).join('')}</div>
+    </div>
     <div class="row" style="grid-column:1/-1"><button type="button" class="btn" data-a="close">Cancel</button><button class="btn pri">Save</button></div></form>`);
   $('#pf').onsubmit = async e => {
     e.preventDefault(); const v = Object.fromEntries(new FormData(e.target));
-    await db.put('products', { ...p, name: v.name.trim(), sku: v.sku.trim(), category: v.category.trim(), icon: v.icon, img: e.target.photo.files[0] ? await shrink(e.target.photo.files[0]) : p.img || '',
-      cost: +v.cost, price: +v.price, stock: +v.stock, low: +v.low, expiry: v.expiry || '', supplierId: v.supplierId ? +v.supplierId : '' });
-    dlg.close(); refresh();
+    const newUoms = [...e.target.querySelectorAll('[data-uom-row]')].map(row => Object.fromEntries(
+      [...row.querySelectorAll('[data-uom-field]')].map(input => [input.dataset.uomField, input.value.trim()])
+    )).map(u => ({ ...u, conversion_factor: Number(u.conversion_factor), selling_price: Number(u.selling_price) }));
+    const codes = [v.barcode.trim(), ...newUoms.map(u => u.barcode)].filter(Boolean);
+    const existingCodes = S.products.filter(x => x.id != p.id).flatMap(x => [x.barcode, x.sku, ...productUoms(x.id).map(u => u.barcode)]).filter(Boolean);
+    if (new Set(codes).size != codes.length || codes.some(code => existingCodes.includes(code)) ||
+      newUoms.some(u => u.barcode == v.sku.trim())) return toast('Each barcode must be unique and different from the product SKU.');
+    try {
+      await db.saveProduct({
+        ...p, name: v.name.trim(), sku: v.sku.trim(), barcode: v.barcode.trim(), category: v.category.trim(),
+        icon: v.icon, img: e.target.photo.files[0] ? await shrink(e.target.photo.files[0]) : p.img || '',
+        average_unit_cost: Number(v.average_unit_cost), selling_price: Number(v.selling_price),
+        stock_quantity: Number(v.stock_quantity), low_stock_threshold: Number(v.low_stock_threshold),
+        expiry: v.expiry || '', supplierId: v.supplierId ? Number(v.supplierId) : '',
+      }, newUoms, p.stock_quantity);
+      dlg.close(); await refresh();
+    } catch (error) {
+      console.error('Could not save product', error); toast(error.message || 'Could not save product');
+    }
   };
 }
 
@@ -170,7 +232,14 @@ function renderSup() {
     S.suppliers.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.contact)}</td><td>${esc(s.phone)}</td><td>${esc(s.email)}</td><td>${esc(s.notes)}</td>
     <td style="white-space:nowrap"><button class="btn" data-a="editSup" data-id="${s.id}">Edit</button> <button class="btn danger" data-a="delSup" data-id="${s.id}">Delete</button></td></tr>`).join('');
   $('#rsid').innerHTML = S.suppliers.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
-  $('#rpid').innerHTML = S.products.map(p => `<option value="${p.id}">${esc(p.name)} (${p.stock})</option>`).join('');
+  $('#rpid').innerHTML = S.products.map(p => `<option value="${p.id}">${esc(p.name)} (${formatStock(p)})</option>`).join('');
+  renderRestockUoms();
+}
+function renderRestockUoms() {
+  const p = find(+$('#rpid').value);
+  if (!p) { $('#ruom').innerHTML = '<option value="">Base unit</option>'; return; }
+  $('#ruom').innerHTML = `<option value="">Base unit (1 ${esc(p.name)})</option>` + productUoms(p.id)
+    .map(u => `<option value="${u.id}">${esc(u.uom_name)} (${u.conversion_factor} units)</option>`).join('');
 }
 function supForm(id) {
   const s = S.suppliers.find(x => x.id == id) || { name: '', contact: '', phone: '', email: '', notes: '' };
@@ -181,17 +250,34 @@ function supForm(id) {
 }
 $('#rf').onsubmit = async e => {
   e.preventDefault(); const f = Object.fromEntries(new FormData(e.target)), p = find(+f.pid);
-  await db.restock({ date: new Date().toISOString(), supplierId: +f.sid, pid: p.id, name: p.name, qty: +f.qty, cost: +f.cost });
-  e.target.reset(); toast('Stock updated'); refresh();
+  const uom = f.uomId ? S.product_uoms.find(x => x.id == +f.uomId && x.product_id == p?.id) : null;
+  const quantity = Number(f.qty), conversionFactor = uom?.conversion_factor || 1, packCost = Number(f.cost);
+  if (!p || (f.uomId && !uom) || !Number.isInteger(quantity) || quantity <= 0 || !Number.isInteger(conversionFactor) || conversionFactor <= 0)
+    return toast('Enter a valid whole-number quantity and pack size.');
+  try {
+    await db.restock({
+      date: new Date().toISOString(), supplierId: Number(f.sid), pid: p.id, name: p.name,
+      quantity_received: quantity, conversion_factor: conversionFactor, base_quantity: quantity * conversionFactor,
+      uom_id: uom?.id || null, uom_name: uom?.uom_name || 'Unit', pack_cost: packCost,
+      unit_cost: packCost / conversionFactor,
+    });
+    e.target.reset(); renderRestockUoms(); toast('Stock received'); await refresh();
+  } catch (error) {
+    console.error('Could not receive stock', error); toast(error.message || 'Could not receive stock');
+  }
 };
 
 /* ---------- History & export ---------- */
 function renderHist() {
   $('#saleT').innerHTML = `<tr><th>Receipt</th><th>Date</th><th>Items</th><th>Payment</th><th>Total</th><th></th></tr>` +
-    [...S.sales].reverse().map(s => `<tr class="${s.voided ? 'void' : ''}"><td>${s.rid}</td><td>${when(s.date)}</td><td>${esc(s.items.map(i => i.qty + '× ' + i.name).join(', '))}</td><td>${esc(s.method)}</td><td>${money(s.total)}</td>
+    [...S.sales].reverse().map(s => `<tr class="${s.voided ? 'void' : ''}"><td>${s.rid}</td><td>${when(s.date)}</td><td>${esc(s.items.map(i => `${i.qty}× ${i.uom_name || 'Unit'} ${i.name}`).join(', '))}</td><td>${esc(s.method)}</td><td>${money(s.total)}</td>
     <td style="white-space:nowrap"><button class="btn" data-a="reprint" data-id="${s.id}">Receipt</button> ${s.voided ? '<span class="tag out">Voided</span>' : `<button class="btn danger" data-a="voidSale" data-id="${s.id}">Void</button>`}</td></tr>`).join('');
-  $('#stockT').innerHTML = `<tr><th>Date</th><th>Supplier</th><th>Product</th><th>Qty</th><th>Unit cost</th></tr>` +
-    [...S.stockins].reverse().map(r => `<tr><td>${when(r.date)}</td><td>${esc(sname(r.supplierId))}</td><td>${esc(r.name)}</td><td>${r.qty}</td><td>${money(r.cost)}</td></tr>`).join('');
+  $('#stockT').innerHTML = `<tr><th>Date</th><th>Supplier</th><th>Product</th><th>Received</th><th>Base units</th><th>Unit cost</th><th>Total cost</th></tr>` +
+    [...S.stockins].reverse().map(r => {
+      const received = r.quantity_received ?? r.qty, factor = r.conversion_factor || 1, base = r.base_quantity ?? received * factor;
+      const unitCost = r.unit_cost ?? r.cost ?? 0, total = received * (r.pack_cost ?? unitCost * factor);
+      return `<tr><td>${when(r.date)}</td><td>${esc(sname(r.supplierId))}</td><td>${esc(r.name)}</td><td>${received} ${esc(r.uom_name || 'Units')}</td><td>${base}</td><td>${money(unitCost)}</td><td>${money(total)}</td></tr>`;
+    }).join('');
 }
 const csv = rows => rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
 function download(name, text, type) {
@@ -241,14 +327,14 @@ function held() {
 /* ---------- Dashboard (Chart.js) ---------- */
 const CH = {}, mk = (id, cfg) => { CH[id]?.destroy(); CH[id] = new Chart($('#' + id), cfg); };
 const dk = d => { d = new Date(d); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
-const profit = s => s.items.reduce((a, i) => a + (i.price - (i.cost ?? find(i.pid)?.cost ?? 0)) * i.qty, 0) - (s.disc || 0);
+const profit = s => s.items.reduce((a, i) => a + (i.price - (i.cost ?? find(i.pid)?.average_unit_cost ?? 0) * (i.conversion_factor || 1)) * i.qty, 0) - (s.disc || 0);
 function renderDash() {
   const N = +$('#dper').value, sum = (a, f) => a.reduce((x, s) => x + f(s), 0), td = live().filter(s => dk(s.date) == dk(new Date()));
-  const low = S.products.filter(p => p.stock <= p.low).sort((a, b) => a.stock - b.stock);
+  const low = S.products.filter(p => p.stock_quantity <= p.low_stock_threshold).sort((a, b) => a.stock_quantity - b.stock_quantity);
   const dl = p => Math.ceil((new Date(p.expiry) - Date.now()) / 864e5), exp = S.products.filter(p => p.expiry && dl(p) <= 7);
   $('#kpis').innerHTML = [['Revenue today', money(sum(td, s => s.total))], ['Net profit today', money(sum(td, profit))], ['Transactions today', td.length], ['Low-stock items', low.length]]
     .map(([l, v], i) => `<div class="kpi ${i == 3 ? 'gold' : ''}"><small>${l}</small><b>${v}</b></div>`).join('');
-  $('#alerts').innerHTML = low.slice(0, 4).map(p => `<div class="alert">${ic('alert')}<span><b>${esc(p.name)}</b> — ${p.stock <= 0 ? 'out of stock' : p.stock + ' left'}</span><button class="btn" data-a="reorder" data-id="${p.id}">Reorder</button></div>`).join('')
+  $('#alerts').innerHTML = low.slice(0, 4).map(p => `<div class="alert">${ic('alert')}<span><b>${esc(p.name)}</b> — ${formatStock(p)}</span><button class="btn" data-a="reorder" data-id="${p.id}">Reorder</button></div>`).join('')
     + exp.map(p => `<div class="alert exp">${ic('alert')}<span><b>${esc(p.name)}</b> — ${dl(p) < 0 ? 'expired' : 'expires in ' + dl(p) + ' day(s)'}</span></div>`).join('') || '<div class="alert ok">All stock levels look healthy.</div>';
   if (typeof Chart == 'undefined') { $('#cnote').hidden = false; return; } $('#cnote').hidden = true;
   const days = [...Array(N)].map((_, i) => { const d = new Date(); d.setDate(d.getDate() - (N - 1 - i)); return d; });
@@ -269,7 +355,10 @@ async function demo() { // adds ~70 random sales over the last 2 weeks so the ch
   const r = n => Math.floor(Math.random() * n);
   for (let n = 0; n < 70; n++) {
     const d = new Date(); d.setDate(d.getDate() - r(14)); d.setHours(7 + Math.floor(Math.random() ** 1.4 * 14), r(60));
-    const items = [...Array(1 + r(3))].map(() => { const p = S.products[r(S.products.length)]; return { pid: p.id, name: p.name, sku: p.sku, qty: 1 + r(3), price: p.price, cost: p.cost, cat: p.category }; });
+    const items = [...Array(1 + r(3))].map(() => { const p = S.products[r(S.products.length)], qty = 1 + r(3); return {
+      pid: p.id, name: p.name, sku: p.sku, qty, uom_name: 'Unit', conversion_factor: 1,
+      base_quantity: qty, price: p.selling_price, cost: p.average_unit_cost, cat: p.category,
+    }; });
     const sub = items.reduce((a, i) => a + i.price * i.qty, 0);
     await db.put('sales', { rid: 'D' + n + Date.now().toString(36).toUpperCase(), date: d.toISOString(), method: ['Cash USD', 'Cash USD', 'ZiG', 'EcoCash', 'Card'][r(5)], items, sub, disc: 0, tax: 0, total: sub, tendered: sub, change: 0, due: sub, cur: '$', customer: '' });
   }
@@ -286,7 +375,7 @@ const shrink = f => new Promise(r => { // resize to max 160px JPEG data-URL so p
   im.src = URL.createObjectURL(f);
 });
 const live = () => S.sales.filter(s => !s.voided);
-const topIds = () => { const m = {}, t0 = Date.now() - 30 * 864e5; live().forEach(s => new Date(s.date) >= t0 && s.items.forEach(i => m[i.pid] = (m[i.pid] || 0) + i.qty)); return new Set(Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, 3).map(x => +x[0])); };
+const topIds = () => { const m = {}, t0 = Date.now() - 30 * 864e5; live().forEach(s => new Date(s.date) >= t0 && s.items.forEach(i => m[i.pid] = (m[i.pid] || 0) + i.qty * (i.conversion_factor || 1))); return new Set(Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, 3).map(x => +x[0])); };
 const hashPin = async p => { try { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('pos|' + p)))].map(b => b.toString(16).padStart(2, '0')).join(''); } catch { return 'x' + btoa(p); } };
 const RANK = { Cashier: 1, Manager: 2, Admin: 3 };
 const ALLOW = { Cashier: ['pos', 'cus', 'hist'], Manager: ['pos', 'dash', 'inv', 'sup', 'cus', 'cash', 'hist'] }; // Admin = everything
@@ -328,16 +417,21 @@ const ACT = {
   view: b => { if (!can(b.dataset.v)) return toast('Not allowed for your role'); $$('.view').forEach(v => v.classList.toggle('on', v.id == b.dataset.v)); $$('#nav button').forEach(x => x.classList.toggle('on', x == b)); if (b.dataset.v == 'dash') renderDash(); },
   drawer: () => $('#cart').classList.toggle('open'),
   cat: b => { S.cat = b.dataset.v; renderPills(); renderGrid(); },
-  add: b => { add(+b.dataset.id); b.classList.add('flash'); setTimeout(() => b.classList.remove('flash'), 250); },
-  inc: b => add(+b.dataset.id),
-  dec: b => { const l = S.cart.find(l => l.id == b.dataset.id); if (--l.qty <= 0) S.cart = S.cart.filter(x => x != l); renderCart(); },
-  rm: b => { S.cart = S.cart.filter(l => l.id != b.dataset.id); renderCart(); },
+  add: b => { if (add(+b.dataset.id)) { b.classList.add('flash'); setTimeout(() => b.classList.remove('flash'), 250); } },
+  inc: b => add(+b.dataset.id, +b.dataset.uom || null),
+  dec: b => {
+    const uomId = +b.dataset.uom || null, l = S.cart.find(l => l.id == b.dataset.id && l.uom_id == uomId);
+    if (l && --l.qty <= 0) S.cart = S.cart.filter(x => x != l); renderCart();
+  },
+  rm: b => { const uomId = +b.dataset.uom || null; S.cart = S.cart.filter(l => !(l.id == b.dataset.id && l.uom_id == uomId)); renderCart(); },
   checkout, close: () => dlg.close(), clear: () => { S.cart = []; S.disc = 0; renderCart(); }, discount: discountForm,
-  reorder: b => { ACT.view($('#nav [data-v=sup]')); $('#rpid').value = b.dataset.id; toast('Enter the quantity to reorder'); },
+  reorder: b => { ACT.view($('#nav [data-v=sup]')); $('#rpid').value = b.dataset.id; renderRestockUoms(); toast('Enter the quantity to reorder'); },
   addL: b => listForm(b.dataset.s), editL: b => listForm(b.dataset.s, b.dataset.id),
   delL: async b => { if (needs('Manager') && confirm('Delete this entry?')) { await db.del(b.dataset.s, +b.dataset.id); refresh(); } },
   hold, held, demo,
   logout: () => { sessionStorage.removeItem('pos-user'); S.user = null; login(); },
+  addUom: () => $('#uomRows').insertAdjacentHTML('beforeend', uomFields({})),
+  removeUom: b => b.closest('[data-uom-row]').remove(),
   startNewStore: async () => {
     if (!needs('Admin') || !confirm('Start a new store? This permanently deletes all sales, products, suppliers, customers, staff, stock-in history, cash entries, held orders, and store settings on this device. The starter catalog will be restored.')) return;
     try {
@@ -363,22 +457,26 @@ const ACT = {
   },
   dropHeld: async b => { await db.del('held', +b.dataset.id); await refresh(); held(); }, print: () => window.print(),
   addProd: () => prodForm(), editProd: b => prodForm(+b.dataset.id),
-  delProd: async b => { if (needs('Manager') && confirm('Delete this product?')) { await db.del('products', +b.dataset.id); refresh(); } },
+  delProd: async b => { if (needs('Manager') && confirm('Delete this product?')) { await db.deleteProduct(+b.dataset.id); refresh(); } },
   addSup: () => supForm(), editSup: b => supForm(+b.dataset.id),
   delSup: async b => { if (needs('Manager') && confirm('Delete this supplier?')) { await db.del('suppliers', +b.dataset.id); refresh(); } },
   reprint: b => showReceipt(S.sales.find(s => s.id == b.dataset.id)),
-  expJSON: () => download('pos-backup.json', JSON.stringify({ exported: new Date().toISOString(), products: S.products, suppliers: S.suppliers, sales: S.sales, stockins: S.stockins, customers: S.customers, expenses: S.expenses, users: S.users }, null, 2), 'application/json'),
-  expSales: () => download('sales.csv', csv([['Receipt', 'Date', 'Items', 'Payment', 'Total'], ...S.sales.map(s => [s.rid, s.date, s.items.map(i => i.qty + 'x ' + i.name).join('; '), s.method, s.total.toFixed(2)])]), 'text/csv'),
-  expStock: () => download('stock-in.csv', csv([['Date', 'Supplier', 'Product', 'Qty', 'UnitCost'], ...S.stockins.map(r => [r.date, sname(r.supplierId), r.name, r.qty, r.cost])]), 'text/csv'),
+  expJSON: async () => download('pos-backup.json', JSON.stringify({ exported: new Date().toISOString(), products: S.products, product_uoms: S.product_uoms, stock_movements: await db.all('stock_movements'), suppliers: S.suppliers, sales: S.sales, stockins: S.stockins, customers: S.customers, expenses: S.expenses, users: S.users, held: S.held }, null, 2), 'application/json'),
+  expSales: () => download('sales.csv', csv([['Receipt', 'Date', 'Items', 'Payment', 'Total'], ...S.sales.map(s => [s.rid, s.date, s.items.map(i => `${i.qty}x ${i.uom_name || 'Unit'} ${i.name} (${i.base_quantity ?? i.qty * (i.conversion_factor || 1)} base units)`).join('; '), s.method, s.total.toFixed(2)])]), 'text/csv'),
+  expStock: () => download('stock-in.csv', csv([['Date', 'Supplier', 'Product', 'Received', 'BaseUnits', 'UnitCost'], ...S.stockins.map(r => [r.date, sname(r.supplierId), r.name, `${r.quantity_received ?? r.qty} ${r.uom_name || 'Units'}`, r.base_quantity ?? (r.quantity_received ?? r.qty) * (r.conversion_factor || 1), r.unit_cost ?? r.cost])]), 'text/csv'),
 };
 document.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b) ACT[b.dataset.a]?.(b); });
 $('#q').oninput = e => { S.q = e.target.value; renderGrid(); };
 $('#q').onkeydown = e => { // barcode scanners "type" the code then press Enter
-  if (e.key != 'Enter') return; const p = S.products.find(p => String(p.sku) == e.target.value.trim());
-  if (p && p.stock > 0) { add(p.id); e.target.value = ''; S.q = ''; renderGrid(); }
+  if (e.key != 'Enter') return;
+  const code = e.target.value.trim(), uom = S.product_uoms.find(u => u.barcode == code);
+  const p = uom ? find(uom.product_id) : S.products.find(p => p.barcode == code || String(p.sku) == code);
+  if (!p) return;
+  if (add(p.id, uom?.id || null)) { e.target.value = ''; S.q = ''; renderGrid(); }
 };
 $('#taxOn').onchange = e => { S.tax = e.target.checked; renderCart(); };
 $('#iq').oninput = $('#isort').onchange = renderInv;
+$('#rpid').onchange = renderRestockUoms;
 const net = () => { const n = $('#net'); n.textContent = navigator.onLine ? 'Online' : 'Offline'; n.classList.toggle('off', !navigator.onLine); };
 addEventListener('online', net); addEventListener('offline', net);
 async function requestPersistentStorage() {

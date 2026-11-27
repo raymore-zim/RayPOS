@@ -49,9 +49,9 @@
   <!-- 2. INVENTORY -->
   <section id="inv" class="view">
     <div class="bar"><label for="iq" style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0">Search products</label><input id="iq" type="search" placeholder="Search products…">
-      <label for="isort">Sort products</label><select id="isort"><option value="name:a">Name A-Z</option><option value="price:a">Price ↑</option><option value="price:d">Price ↓</option><option value="stock:a">Stock ↑</option><option value="stock:d">Stock ↓</option></select>
+      <label for="isort">Sort products</label><select id="isort"><option value="name:a">Name A-Z</option><option value="selling_price:a">Price ↑</option><option value="selling_price:d">Price ↓</option><option value="stock_quantity:a">Stock ↑</option><option value="stock_quantity:d">Stock ↓</option></select>
       <button class="btn pri" data-a="addProd">+ Product</button></div>
-    <div class="scroll"><table id="invT"><thead><tr><th scope="col">Product</th><th scope="col">SKU</th><th scope="col">Category</th><th scope="col">Price</th><th scope="col">Stock</th><th scope="col">Actions</th></tr></thead></table></div>
+    <div class="scroll"><table id="invT"><thead><tr><th scope="col">Product</th><th scope="col">SKU</th><th scope="col">Category</th><th scope="col">Average unit cost</th><th scope="col">Unit price</th><th scope="col">Stock</th><th scope="col">Actions</th></tr></thead></table></div>
   </section>
 
   <!-- 3. SUPPLIERS & STOCK-IN -->
@@ -62,8 +62,9 @@
     <form id="rf" class="fg panel">
       <label>Supplier<select name="sid" id="rsid" required></select></label>
       <label>Product<select name="pid" id="rpid" required></select></label>
-      <label>Quantity received<input name="qty" type="number" min="1" required></label>
-      <label>Unit cost ($)<input name="cost" type="number" step="0.01" min="0" required></label>
+      <label>Unit / pack<select name="uomId" id="ruom"></select></label>
+      <label>Quantity received<input name="qty" type="number" min="1" step="1" required></label>
+      <label>Cost per selected unit ($)<input name="cost" type="number" step="0.01" min="0" required></label>
       <button class="btn pri">Receive stock</button>
     </form>
   </section>
@@ -74,7 +75,7 @@
       <span><button class="btn" data-a="expJSON">Export JSON</button> <button class="btn" data-a="expSales">Sales CSV</button> <button class="btn" data-a="expStock">Stock-in CSV</button></span></div>
     <div class="scroll"><table id="saleT"><thead><tr><th scope="col">Sales</th></tr></thead></table></div>
     <h3>Stock-In Log</h3>
-    <div class="scroll"><table id="stockT"><thead><tr><th scope="col">Date</th><th scope="col">Supplier</th><th scope="col">Product</th><th scope="col">Quantity</th><th scope="col">Unit Cost</th><th scope="col">Total</th></tr></thead></table></div>
+    <div class="scroll"><table id="stockT"><thead><tr><th scope="col">Date</th><th scope="col">Supplier</th><th scope="col">Product</th><th scope="col">Received</th><th scope="col">Base units</th><th scope="col">Unit cost</th><th scope="col">Total cost</th></tr></thead></table></div>
   </section>
 <section id="dash" class="view"><div class="bar"><h3>Dashboard</h3><label for="dper">Period</label><select id="dper"><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select></div>
 <div id="kpis" class="kpis"></div><div id="alerts"></div><p id="cnote" class="muted" hidden>Charts could not load. Reopen RayPOS online to update the app, then try again.</p>
