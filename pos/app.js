@@ -204,6 +204,7 @@ function prodForm(id) {
     <div class="row" style="grid-column:1/-1"><button type="button" class="btn" data-a="close">Cancel</button><button class="btn pri">Save</button></div></form>`);
   $('#pf').onsubmit = async e => {
     e.preventDefault(); const v = Object.fromEntries(new FormData(e.target));
+    const photo = e.target.querySelector('input[name="photo"]')?.files?.[0];
     const newUoms = [...e.target.querySelectorAll('[data-uom-row]')].map(row => Object.fromEntries(
       [...row.querySelectorAll('[data-uom-field]')].map(input => [input.dataset.uomField, input.value.trim()])
     )).map(u => ({ ...u, conversion_factor: Number(u.conversion_factor), selling_price: Number(u.selling_price) }));
@@ -214,7 +215,7 @@ function prodForm(id) {
     try {
       await db.saveProduct({
         ...p, name: v.name.trim(), sku: v.sku.trim(), barcode: v.barcode.trim(), category: v.category.trim(),
-        icon: v.icon, img: e.target.photo.files[0] ? await shrink(e.target.photo.files[0]) : p.img || '',
+        icon: v.icon, img: photo ? await shrink(photo) : p.img || '',
         average_unit_cost: Number(v.average_unit_cost), selling_price: Number(v.selling_price),
         stock_quantity: Number(v.stock_quantity), low_stock_threshold: Number(v.low_stock_threshold),
         expiry: v.expiry || '', supplierId: v.supplierId ? Number(v.supplierId) : '',
